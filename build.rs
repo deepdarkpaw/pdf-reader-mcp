@@ -9,13 +9,22 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Directories searched for the PDFium library, relative to the crate root.
+/// The pinned archives put `pdfium.dll` in `bin/` and the `.so`/`.dylib` in `lib/`.
+const LIBRARY_DIRS: [&str; 4] = [
+    ".",
+    "vendor/pdfium",
+    "vendor/pdfium/bin",
+    "vendor/pdfium/lib",
+];
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=PDFIUM_DLL_PATH");
     for candidate in ["pdfium.dll", "libpdfium.so", "libpdfium.dylib"] {
-        println!("cargo:rerun-if-changed={candidate}");
-        println!("cargo:rerun-if-changed=vendor/pdfium/{candidate}");
-        println!("cargo:rerun-if-changed=vendor/pdfium/bin/{candidate}");
+        for base in LIBRARY_DIRS {
+            println!("cargo:rerun-if-changed={base}/{candidate}");
+        }
     }
 
     let Some(profile_dir) = profile_directory() else {
@@ -58,6 +67,7 @@ fn locate_library() -> Option<PathBuf> {
             for path in [
                 candidate.join(file_name),
                 candidate.join("bin").join(file_name),
+                candidate.join("lib").join(file_name),
             ] {
                 if path.is_file() {
                     return Some(path);
@@ -65,7 +75,7 @@ fn locate_library() -> Option<PathBuf> {
             }
         }
     }
-    for base in [".", "vendor/pdfium", "vendor/pdfium/bin"] {
+    for base in LIBRARY_DIRS {
         let path = Path::new(base).join(file_name);
         if path.is_file() {
             return Some(path);
@@ -84,11 +94,15 @@ fn platform_library_name() -> &'static str {
     }
 }
 
+/// Copies the library unless an identical copy (same size and timestamp) is present.
 fn copy_if_changed(source: &Path, target_dir: &Path) -> std::io::Result<()> {
     fs::create_dir_all(target_dir)?;
     let target = target_dir.join(source.file_name().unwrap_or_default());
-    let source_size = fs::metadata(source)?.len();
-    if fs::metadata(&target).map(|meta| meta.len()).ok() == Some(source_size) {
+    let source_meta = fs::metadata(source)?;
+    if let Ok(target_meta) = fs::metadata(&target)
+        && target_meta.len() == source_meta.len()
+        && target_meta.modified().ok() == source_meta.modified().ok()
+    {
         return Ok(());
     }
     fs::copy(source, &target)?;
