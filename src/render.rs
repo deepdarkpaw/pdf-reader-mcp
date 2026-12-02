@@ -103,7 +103,7 @@ pub fn search(outcome: &SearchOutcome) -> String {
             outcome.file_name, outcome.scanned_pages, outcome.total_pages
         );
         if outcome.scanned_chars == 0 {
-            message.push_str("\n");
+            message.push('\n');
             message.push_str(SCAN_HINT);
         }
         return message;
