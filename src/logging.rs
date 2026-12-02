@@ -23,7 +23,7 @@ pub type LogGuard = Option<WorkerGuard>;
 pub fn init(config: &Config, exe_dir: &Path) -> LogGuard {
     let filter = match std::env::var(LOG_FILTER_ENV) {
         Ok(value) if !value.trim().is_empty() => EnvFilter::new(value),
-        _ => EnvFilter::new(format!("{},pdfium_render=warn", config.log_level)),
+        _ => EnvFilter::new(format!("{},pdfium_render=warn,rmcp=warn", config.log_level)),
     };
 
     let stderr_layer = fmt::layer()

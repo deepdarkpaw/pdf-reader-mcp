@@ -4,7 +4,7 @@
 //!
 //! 1. built-in defaults (below),
 //! 2. an optional `pdf-reader.toml` (explicit `--config`, `PDF_READER_CONFIG`,
-//!    the executable's directory, then the current directory),
+//!    or the executable's directory),
 //! 3. `PDF_READER_*` environment variables.
 //!
 //! Unknown keys in the configuration file are rejected so that a typo cannot
@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-/// File name searched next to the executable and in the current directory.
+/// File name searched next to the executable.
 pub const CONFIG_FILE_NAME: &str = "pdf-reader.toml";
 
 /// Environment variable holding an explicit configuration path.
@@ -35,7 +35,7 @@ pub struct Config {
     /// Largest PDF accepted, in MB. The file is loaded into memory by PDFium,
     /// so this bounds peak resident memory.
     pub max_file_size_mb: u64,
-    /// Upper bound on cached extracted page text, in MB.
+    /// Upper bound on cached extracted page text, in MB (0 disables the cache).
     pub cache_size_mb: u64,
     /// Output budget used by `read_pdf` when the caller omits `max_chars`.
     pub default_max_chars: usize,
@@ -43,7 +43,10 @@ pub struct Config {
     pub max_output_chars: usize,
     /// Default number of outline entries printed by `get_pdf_info`.
     pub max_outline_entries: usize,
-    /// `auto` to search for the PDFium library, or an explicit path to it.
+    /// Total encoded image bytes `extract_pdf_images` may return in one call, in MB.
+    pub max_inline_image_mb: u64,
+    /// `auto` loads the PDFium library next to the executable; otherwise an
+    /// absolute path to the library.
     pub pdfium_library: String,
     /// Log level used when `PDF_READER_LOG` is not set.
     pub log_level: String,
@@ -59,6 +62,7 @@ impl Default for Config {
             default_max_chars: 20_000,
             max_output_chars: 400_000,
             max_outline_entries: 200,
+            max_inline_image_mb: 4,
             pdfium_library: "auto".to_string(),
             log_level: "info".to_string(),
             log_to_file: true,
@@ -73,13 +77,14 @@ impl Config {
         wanted.clamp(1, self.max_output_chars)
     }
 
-    /// Cache capacity expressed in characters.
-    pub fn cache_capacity_chars(&self) -> usize {
-        // 1 MB of UTF-8 text is at least ~1M characters for ASCII and ~350K for
-        // CJK; budget characters so CJK documents do not blow the memory cap.
-        (self.cache_size_mb as usize)
-            .saturating_mul(512 * 1024)
-            .max(64 * 1024)
+    /// Maximum retained UTF-8 payload in bytes. Zero disables caching.
+    pub fn cache_capacity_bytes(&self) -> usize {
+        (self.cache_size_mb as usize).saturating_mul(1024 * 1024)
+    }
+
+    /// Inline image budget in bytes.
+    pub fn inline_image_budget_bytes(&self) -> usize {
+        (self.max_inline_image_mb as usize).saturating_mul(1024 * 1024)
     }
 
     /// Largest accepted file size in bytes.
@@ -102,7 +107,10 @@ pub struct LoadedConfig {
 /// Resolves the configuration file and applies environment overrides.
 pub fn load(explicit: Option<&Path>, exe_dir: &Path) -> Result<LoadedConfig, String> {
     let mut warnings = Vec::new();
-    let path = resolve_config_path(explicit, exe_dir, &mut warnings);
+    let path = explicit
+        .map(Path::to_path_buf)
+        .or_else(|| env::var_os(CONFIG_PATH_ENV).map(PathBuf::from))
+        .or_else(|| bundled_config(exe_dir));
 
     let mut config = match &path {
         Some(path) => parse_file(path)?,
@@ -119,29 +127,9 @@ pub fn load(explicit: Option<&Path>, exe_dir: &Path) -> Result<LoadedConfig, Str
     })
 }
 
-fn resolve_config_path(
-    explicit: Option<&Path>,
-    exe_dir: &Path,
-    warnings: &mut Vec<String>,
-) -> Option<PathBuf> {
-    if let Some(path) = explicit {
-        return Some(path.to_path_buf());
-    }
-    if let Some(value) = env::var_os(CONFIG_PATH_ENV) {
-        let path = PathBuf::from(value);
-        if path.is_file() {
-            return Some(path);
-        }
-        warnings.push(format!(
-            "{CONFIG_PATH_ENV} points at '{}', which is not a file; falling back to defaults",
-            path.display()
-        ));
-    }
-    let candidates = [
-        exe_dir.join(CONFIG_FILE_NAME),
-        PathBuf::from(CONFIG_FILE_NAME),
-    ];
-    candidates.into_iter().find(|path| path.is_file())
+fn bundled_config(exe_dir: &Path) -> Option<PathBuf> {
+    let path = exe_dir.join(CONFIG_FILE_NAME);
+    path.is_file().then_some(path)
 }
 
 fn parse_file(path: &Path) -> Result<Config, String> {
@@ -179,6 +167,12 @@ fn apply_env(config: &mut Config, warnings: &mut Vec<String>) {
         "PDF_READER_MAX_OUTLINE_ENTRIES",
         "max_outline_entries",
         |v| config.max_outline_entries = v as usize,
+        warnings,
+    );
+    apply_env_number(
+        "PDF_READER_MAX_INLINE_IMAGE_MB",
+        "max_inline_image_mb",
+        |v| config.max_inline_image_mb = v,
         warnings,
     );
 
@@ -261,6 +255,13 @@ fn normalise(config: &mut Config, warnings: &mut Vec<String>) {
         "max_outline_entries",
         warnings,
     );
+    clamp_u64(
+        &mut config.max_inline_image_mb,
+        1,
+        64,
+        "max_inline_image_mb",
+        warnings,
+    );
 
     if config.default_max_chars > config.max_output_chars {
         warnings.push(format!(
@@ -325,7 +326,11 @@ pub fn template() -> String {
          # Default number of outline entries printed by get_pdf_info.\n\
          max_outline_entries = {}\n\
          \n\
-         # \"auto\" searches for the PDFium library, or give an explicit path.\n\
+         # Total encoded image data extract_pdf_images may return per call, in MB.\n\
+         max_inline_image_mb = {}\n\
+         \n\
+         # \"auto\" loads the PDFium library next to this executable; otherwise give an\n\
+         # absolute path (relative paths are rejected).\n\
          pdfium_library = \"auto\"\n\
          \n\
          # error | warn | info | debug | trace\n\
@@ -337,7 +342,8 @@ pub fn template() -> String {
         defaults.cache_size_mb,
         defaults.default_max_chars,
         defaults.max_output_chars,
-        defaults.max_outline_entries
+        defaults.max_outline_entries,
+        defaults.max_inline_image_mb
     )
 }
 
@@ -363,6 +369,7 @@ mod tests {
         assert_eq!(parsed.max_file_size_mb, defaults.max_file_size_mb);
         assert_eq!(parsed.default_max_chars, defaults.default_max_chars);
         assert_eq!(parsed.log_to_file, defaults.log_to_file);
+        assert_eq!(parsed.max_inline_image_mb, defaults.max_inline_image_mb);
     }
 
     #[test]

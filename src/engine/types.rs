@@ -6,6 +6,8 @@
 
 use std::path::PathBuf;
 
+use crate::imaging::{Encoded, OutputFormat};
+
 /// Upper bound on pages returned by one `read_pdf` call.
 pub const MAX_PAGES_PER_READ: usize = 500;
 
@@ -14,6 +16,14 @@ pub const MAX_SEARCH_MATCHES: usize = 200;
 
 /// Upper bound on `search_pdf.context_chars`.
 pub const MAX_CONTEXT_CHARS: usize = 4_000;
+
+/// Images smaller than this on either side are treated as decoration by default
+/// (rules, bullets, spacer pixels) and are not counted in `read_pdf` headers.
+pub const DEFAULT_MIN_IMAGE_SIDE: u32 = 24;
+
+/// Images with more pixels than this are skipped to keep memory bounded
+/// (64 M pixels is roughly a 256 MB RGBA buffer).
+pub const MAX_IMAGE_PIXELS: u64 = 64_000_000;
 
 /// Where the text of a page came from during assembly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +45,8 @@ pub struct PageBlock {
     pub full_chars: usize,
     /// Text returned to the caller (possibly truncated).
     pub shown: String,
+    /// Images on the page (see [`DEFAULT_MIN_IMAGE_SIDE`]).
+    pub images: usize,
     /// Origin of the text, used to report cache efficiency in the log.
     pub source: PageTextSource,
 }
@@ -138,7 +150,7 @@ pub struct InfoOutcome {
     pub pdf_version: Option<String>,
     /// True when the document is encrypted.
     pub encrypted: bool,
-    /// Security handler details such as `128-bit AES (security handler revision 4)`.
+    /// Security handler revision when reported by PDFium.
     pub encryption_detail: Option<String>,
     /// Metadata tags in a stable order.
     pub metadata: Vec<(String, String)>,
@@ -196,4 +208,116 @@ pub struct InfoRequest {
     pub include_outline: bool,
     /// Maximum outline entries to return.
     pub max_outline_entries: Option<usize>,
+}
+
+/// Where extracted images go.
+#[derive(Debug, Clone)]
+pub enum ImageTarget {
+    /// Down-scaled encodings returned in the MCP response.
+    Inline {
+        /// Longest side of each returned image, in pixels.
+        max_dimension: u32,
+        /// Total encoded bytes allowed in one response.
+        budget_bytes: usize,
+    },
+    /// Full-resolution files written into a directory.
+    Directory {
+        /// Destination directory (created when missing).
+        dir: PathBuf,
+        /// Replace files that already exist.
+        overwrite: bool,
+    },
+}
+
+/// Arguments for `extract_pdf_images` / `save_pdf_images`.
+#[derive(Debug, Clone)]
+pub struct ImageRequest {
+    /// Base document request.
+    pub doc: DocRequest,
+    /// Raw `pages` argument.
+    pub pages: Option<String>,
+    /// Maximum images to return or save.
+    pub max_images: usize,
+    /// Skip images smaller than this on either side.
+    pub min_side: u32,
+    /// Output encoding.
+    pub format: OutputFormat,
+    /// Inline response or directory.
+    pub target: ImageTarget,
+}
+
+/// What happened to one extracted image.
+#[derive(Debug, Clone)]
+pub enum ImagePayload {
+    /// Encoded for the response.
+    Inline(Encoded),
+    /// Written to disk.
+    Saved {
+        /// Destination path.
+        path: String,
+        /// Encoded width and height.
+        width: u32,
+        /// Encoded height.
+        height: u32,
+        /// Bytes written.
+        bytes: u64,
+        /// File format label, `PNG` or `JPEG`.
+        format: &'static str,
+    },
+    /// The destination already existed and `overwrite` was false.
+    AlreadyExists {
+        /// Existing path.
+        path: String,
+    },
+}
+
+/// One image found on a page.
+#[derive(Debug, Clone)]
+pub struct ExtractedImage {
+    /// 1-indexed page number.
+    pub page_number: usize,
+    /// 1-based position among all image objects on the page, in content order.
+    pub index_on_page: usize,
+    /// Native pixel width.
+    pub source_width: u32,
+    /// Native pixel height.
+    pub source_height: u32,
+    /// Result for this image.
+    pub payload: ImagePayload,
+}
+
+/// Why image extraction stopped before the end of the selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageStop {
+    /// `max_images` was reached and more images exist.
+    Limit,
+    /// The next image would exceed the inline byte budget.
+    Budget,
+}
+
+/// Result of an image extraction call.
+#[derive(Debug, Clone, Default)]
+pub struct ImageOutcome {
+    /// File name without directory.
+    pub file_name: String,
+    /// Total pages in the document.
+    pub total_pages: usize,
+    /// Pages whose objects were visited.
+    pub scanned_pages: usize,
+    /// Images returned or saved, in document order.
+    pub images: Vec<ExtractedImage>,
+    /// Images below `min_side`.
+    pub skipped_small: usize,
+    /// Images identical to one already returned in this call.
+    pub skipped_duplicate: usize,
+    /// Images above [`MAX_IMAGE_PIXELS`].
+    pub skipped_oversized: usize,
+    /// Images that could not be decoded, encoded or written.
+    pub failures: Vec<String>,
+    /// Set when extraction stopped early: reason, 1-indexed page, image index on that page.
+    pub stop: Option<(ImageStop, usize, usize)>,
+    /// Destination directory for `save_pdf_images`.
+    pub output_dir: Option<String>,
+    /// Inline byte budget that applied, if any.
+    pub budget_bytes: Option<usize>,
 }

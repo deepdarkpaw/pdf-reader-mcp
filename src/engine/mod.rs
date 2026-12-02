@@ -10,6 +10,7 @@
 
 pub mod binding;
 pub mod cache;
+pub mod images;
 pub mod ops;
 pub mod types;
 
@@ -23,20 +24,23 @@ use crate::config::Config;
 use crate::error::{ToolError, ToolResult};
 
 use ops::Core;
-use types::{InfoOutcome, InfoRequest, ReadOutcome, ReadRequest, SearchOutcome, SearchRequest};
+use types::{
+    ImageOutcome, ImageRequest, InfoOutcome, InfoRequest, ReadOutcome, ReadRequest, SearchOutcome,
+    SearchRequest,
+};
 
 type Job = Box<dyn FnOnce(&mut Core) + Send + 'static>;
 
 /// Handle used by tool handlers to reach the engine thread.
 #[derive(Clone)]
 pub struct Engine {
-    jobs: mpsc::UnboundedSender<Job>,
+    jobs: mpsc::Sender<Job>,
 }
 
 impl Engine {
     /// Starts the engine thread and takes ownership of the PDFium bindings.
     pub fn spawn(config: Arc<Config>, pdfium: Pdfium) -> ToolResult<Self> {
-        let (jobs, mut queue) = mpsc::unbounded_channel::<Job>();
+        let (jobs, mut queue) = mpsc::channel::<Job>(32);
 
         std::thread::Builder::new()
             .name("pdfium-engine".to_string())
@@ -48,8 +52,8 @@ impl Engine {
                     if catch_unwind(AssertUnwindSafe(|| job(&mut core))).is_err() {
                         tracing::error!("pdf engine recovered from a panic");
                     }
-                    let (pages, characters, hits, misses) = core.cache_stats();
-                    tracing::debug!(pages, characters, hits, misses, "page cache");
+                    let (pages, bytes, hits, misses) = core.cache_stats();
+                    tracing::debug!(pages, bytes, hits, misses, "page cache");
                 }
                 tracing::debug!("pdf engine stopped");
             })
@@ -75,6 +79,11 @@ impl Engine {
         self.submit(move |core| core.info(request)).await
     }
 
+    /// Extracts embedded images.
+    pub async fn images(&self, request: ImageRequest) -> ToolResult<ImageOutcome> {
+        self.submit(move |core| core.extract_images(request)).await
+    }
+
     async fn submit<T, F>(&self, work: F) -> ToolResult<T>
     where
         F: FnOnce(&mut Core) -> ToolResult<T> + Send + 'static,
@@ -82,12 +91,18 @@ impl Engine {
     {
         let (reply, response) = oneshot::channel::<ToolResult<T>>();
         let job: Job = Box::new(move |core: &mut Core| {
+            if reply.is_closed() {
+                return;
+            }
             let result = catch_unwind(AssertUnwindSafe(|| work(core)))
                 .unwrap_or_else(|payload| Err(ToolError::EnginePanic(panic_message(payload))));
             let _ = reply.send(result);
         });
 
-        self.jobs.send(job).map_err(|_| ToolError::WorkerGone)?;
+        self.jobs.try_send(job).map_err(|e| match e {
+            mpsc::error::TrySendError::Full(_) => ToolError::Busy,
+            mpsc::error::TrySendError::Closed(_) => ToolError::WorkerGone,
+        })?;
 
         response.await.map_err(|_| ToolError::WorkerGone)?
     }

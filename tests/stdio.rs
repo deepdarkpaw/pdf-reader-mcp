@@ -9,6 +9,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::{Value, json};
 
 mod support;
@@ -131,31 +133,20 @@ fn text_of(response: &Value) -> String {
         .unwrap_or_default()
 }
 
-fn engine_available() -> bool {
-    let exe = env!("CARGO_BIN_EXE_pdf-reader");
-    Command::new(exe)
-        .arg("--check")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
-}
-
 #[test]
 fn mcp_stdio_contract() {
-    if !engine_available() {
-        eprintln!("SKIP: PDFium unavailable, cannot run the stdio contract test");
-        return;
-    }
-
-    let directory = tempfile::tempdir().expect("temp dir");
+    let directory = support::scratch_dir();
     let pdf = support::write_fixture(directory.path(), "stdio fixture.pdf");
     let pdf_path = pdf.to_string_lossy().to_string();
 
     let mut server = Server::start();
     let init = server.initialize();
     assert_eq!(init["result"]["serverInfo"]["name"], "pdf-reader");
+    // `#[tool_handler(version = ...)]` only accepts a literal; keep it in step with Cargo.toml.
+    assert_eq!(
+        init["result"]["serverInfo"]["version"],
+        env!("CARGO_PKG_VERSION")
+    );
 
     let tools = server.request(2, "tools/list", json!({}));
     let tools = tools["result"]["tools"].as_array().expect("tool list");
@@ -164,17 +155,34 @@ fn mcp_stdio_contract() {
         .filter_map(|tool| tool["name"].as_str())
         .collect();
     names.sort();
-    assert_eq!(names, vec!["get_pdf_info", "read_pdf", "search_pdf"]);
+    assert_eq!(
+        names,
+        vec![
+            "extract_pdf_images",
+            "get_pdf_info",
+            "read_pdf",
+            "save_pdf_images",
+            "search_pdf"
+        ]
+    );
 
     for tool in tools {
+        let name = tool["name"].as_str().unwrap_or_default();
         assert!(
             !tool["description"].as_str().unwrap_or("").is_empty(),
-            "{} needs a description",
-            tool["name"]
+            "{name} needs a description"
         );
         assert_eq!(tool["inputSchema"]["type"], "object");
-        assert_eq!(tool["inputSchema"]["required"][0], "file_path");
-        assert_eq!(tool["annotations"]["readOnlyHint"], true);
+        let required: Vec<&str> = tool["inputSchema"]["required"]
+            .as_array()
+            .expect("required list")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(required.contains(&"file_path"), "{name}: {required:?}");
+        // Only save_pdf_images writes to disk.
+        let read_only = name != "save_pdf_images";
+        assert_eq!(tool["annotations"]["readOnlyHint"], read_only, "{name}");
     }
 
     let read = server.call_tool(
@@ -184,6 +192,10 @@ fn mcp_stdio_contract() {
     );
     let text = text_of(&read);
     assert!(text.contains("--- Page 2/4"), "unexpected body: {text}");
+    assert!(
+        text.contains("chars, 1 image) ---"),
+        "unexpected body: {text}"
+    );
     assert!(text.contains("PAGE-TWO"));
     assert!(text.contains("PAGE-THREE"));
 
@@ -211,6 +223,39 @@ fn mcp_stdio_contract() {
     let bad_pages = server.call_tool(7, "read_pdf", json!({"file_path": pdf_path, "pages": "0-"}));
     assert_eq!(bad_pages["result"]["isError"], false);
     assert!(text_of(&bad_pages).contains("--- Page 1/4"));
+
+    let images = server.call_tool(
+        8,
+        "extract_pdf_images",
+        json!({"file_path": pdf_path, "pages": "2-3"}),
+    );
+    assert_eq!(images["result"]["isError"], false, "{images}");
+    let blocks = images["result"]["content"].as_array().expect("content");
+    let summary = blocks[0]["text"].as_str().unwrap_or_default();
+    assert!(summary.contains("Extracted 1 image(s)"), "{summary}");
+    assert!(summary.contains("1 duplicate(s)"), "{summary}");
+    let caption = blocks[1]["text"].as_str().unwrap_or_default();
+    assert!(
+        caption.starts_with("[Image 1/1] page 2, image #1: 32x32 px"),
+        "{caption}"
+    );
+    assert_eq!(blocks[2]["type"], "image");
+    assert_eq!(blocks[2]["mimeType"], "image/png");
+    let png = BASE64
+        .decode(blocks[2]["data"].as_str().expect("base64 data"))
+        .expect("valid base64");
+    let decoded = image::load_from_memory(&png).expect("valid PNG");
+    assert_eq!((decoded.width(), decoded.height()), (32, 32));
+
+    let output_dir = directory.path().join("saved");
+    let saved = server.call_tool(
+        9,
+        "save_pdf_images",
+        json!({"file_path": pdf_path, "output_dir": output_dir.to_string_lossy()}),
+    );
+    assert_eq!(saved["result"]["isError"], false, "{saved}");
+    assert!(text_of(&saved).contains("Saved 1 image(s)"));
+    assert!(output_dir.join("stdio fixture-p0002-01.png").is_file());
 
     server.close();
 }

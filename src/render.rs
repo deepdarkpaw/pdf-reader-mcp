@@ -5,21 +5,38 @@
 //! exactly where the response stopped instead of guessing the next page.
 
 use crate::engine::types::{
-    InfoOutcome, MAX_PAGES_PER_READ, ReadOutcome, SearchOutcome, StopReason, Truncation,
+    ExtractedImage, ImageOutcome, ImagePayload, ImageStop, InfoOutcome, MAX_PAGES_PER_READ,
+    ReadOutcome, SearchOutcome, StopReason, Truncation,
 };
 use crate::text;
 
 /// Appended when the selected pages carry no extractable text.
-const SCAN_HINT: &str = "[No extractable text on these pages. The document is probably a scan or uses outlined glyphs; OCR is required to read it.]";
+const SCAN_HINT: &str = "[No extractable text on these pages. If they are scans or figures, call \
+extract_pdf_images with the same pages to view them as images.]";
+
+/// Header line printed before each page body (includes the trailing newline).
+///
+/// Shared with the engine so the character budget accounts for it exactly.
+pub fn page_header(page_number: usize, total_pages: usize, chars: usize, images: usize) -> String {
+    match images {
+        0 => format!("--- Page {page_number}/{total_pages} ({chars} chars) ---\n"),
+        1 => format!("--- Page {page_number}/{total_pages} ({chars} chars, 1 image) ---\n"),
+        n => format!("--- Page {page_number}/{total_pages} ({chars} chars, {n} images) ---\n"),
+    }
+}
 
 /// Renders a `read_pdf` response.
 pub fn read(outcome: &ReadOutcome) -> String {
     let mut body = String::new();
     for block in &outcome.blocks {
-        body.push_str(&format!(
-            "--- Page {}/{} ({} chars) ---\n{}\n\n",
-            block.page_number, block.total_pages, block.full_chars, block.shown
+        body.push_str(&page_header(
+            block.page_number,
+            block.total_pages,
+            block.full_chars,
+            block.images,
         ));
+        body.push_str(&block.shown);
+        body.push_str("\n\n");
     }
     let mut out = body.trim_end().to_string();
 
@@ -193,6 +210,124 @@ pub fn info(outcome: &InfoOutcome) -> String {
     lines.join("\n")
 }
 
+/// Summary line(s) for an image extraction call.
+pub fn images_summary(outcome: &ImageOutcome) -> String {
+    let mut lines = Vec::new();
+    let found = outcome.images.len();
+    if found == 0 {
+        lines.push(format!(
+            "No images extracted from {} (scanned {} of {} pages).",
+            outcome.file_name, outcome.scanned_pages, outcome.total_pages
+        ));
+    } else {
+        let (verb, destination) = match outcome.output_dir.as_deref() {
+            Some(dir) => ("Saved", format!(" to {dir}")),
+            None => ("Extracted", String::new()),
+        };
+        lines.push(format!(
+            "{verb} {found} image(s) from {}{destination} (scanned {} of {} pages).",
+            outcome.file_name, outcome.scanned_pages, outcome.total_pages
+        ));
+    }
+
+    let mut skipped = Vec::new();
+    if outcome.skipped_small > 0 {
+        skipped.push(format!("{} below min_side", outcome.skipped_small));
+    }
+    if outcome.skipped_duplicate > 0 {
+        skipped.push(format!("{} duplicate(s)", outcome.skipped_duplicate));
+    }
+    if outcome.skipped_oversized > 0 {
+        skipped.push(format!(
+            "{} larger than 64 megapixels",
+            outcome.skipped_oversized
+        ));
+    }
+    if !skipped.is_empty() {
+        lines.push(format!("Skipped: {}.", skipped.join(", ")));
+    }
+
+    if outcome.output_dir.is_some() {
+        for image in &outcome.images {
+            lines.push(saved_line(image));
+        }
+    }
+
+    for failure in &outcome.failures {
+        lines.push(format!("Failed: {failure}"));
+    }
+
+    if let Some((reason, page, index)) = outcome.stop {
+        let total = outcome.total_pages;
+        lines.push(match reason {
+            ImageStop::Limit => format!(
+                "[Stopped at page {page} image #{index}: max_images ({found}) reached and more \
+                 images exist. Continue with pages=\"{page}-{total}\" or raise max_images.]"
+            ),
+            ImageStop::Budget => format!(
+                "[Stopped at page {page} image #{index}: the next image would exceed the inline \
+                 budget of {}. Continue with pages=\"{page}-{total}\", lower max_dimension, use \
+                 format=\"jpeg\", or call save_pdf_images to write full-resolution files.]",
+                text::human_size(outcome.budget_bytes.unwrap_or(0) as u64)
+            ),
+        });
+    }
+    lines.join("\n")
+}
+
+/// Caption placed before each inline image.
+pub fn image_caption(position: usize, total: usize, image: &ExtractedImage) -> String {
+    match &image.payload {
+        ImagePayload::Inline(encoded) => {
+            let label = if encoded.mime == "image/png" {
+                "PNG"
+            } else {
+                "JPEG"
+            };
+            let scaled =
+                if (encoded.width, encoded.height) == (image.source_width, image.source_height) {
+                    String::new()
+                } else {
+                    format!(", shown at {}x{}", encoded.width, encoded.height)
+                };
+            format!(
+                "[Image {position}/{total}] page {}, image #{}: {}x{} px{scaled} ({label}, {})",
+                image.page_number,
+                image.index_on_page,
+                image.source_width,
+                image.source_height,
+                text::human_size(encoded.bytes.len() as u64)
+            )
+        }
+        _ => saved_line(image),
+    }
+}
+
+fn saved_line(image: &ExtractedImage) -> String {
+    match &image.payload {
+        ImagePayload::Saved {
+            path,
+            width,
+            height,
+            bytes,
+            format,
+        } => format!(
+            "- page {}, image #{}: {path} ({width}x{height} {format}, {})",
+            image.page_number,
+            image.index_on_page,
+            text::human_size(*bytes)
+        ),
+        ImagePayload::AlreadyExists { path } => format!(
+            "- page {}, image #{}: {path} already exists; pass overwrite=true to replace it",
+            image.page_number, image.index_on_page
+        ),
+        ImagePayload::Inline(_) => format!(
+            "- page {}, image #{} (inline)",
+            image.page_number, image.index_on_page
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,6 +339,7 @@ mod tests {
             total_pages: total,
             full_chars: text::char_count(text),
             shown: text.to_string(),
+            images: 0,
             source: PageTextSource::Extracted,
         }
     }
@@ -285,11 +421,11 @@ mod tests {
         };
         let rendered = read(&outcome);
         assert!(rendered.contains("No extractable text"));
-        assert!(rendered.contains("OCR"));
+        assert!(rendered.contains("extract_pdf_images"));
     }
 
     #[test]
-    fn search_over_empty_pages_mentions_ocr() {
+    fn search_over_empty_pages_points_to_image_extraction() {
         let outcome = SearchOutcome {
             file_name: "scan.pdf".into(),
             total_pages: 10,
@@ -393,5 +529,104 @@ mod tests {
         assert!(rendered.contains("Note: password required"));
         assert!(rendered.contains("Metadata: (none)"));
         assert!(rendered.contains("Outline: (none)"));
+    }
+
+    #[test]
+    fn page_headers_mention_images_only_when_present() {
+        assert_eq!(page_header(2, 9, 40, 0), "--- Page 2/9 (40 chars) ---\n");
+        assert_eq!(
+            page_header(2, 9, 40, 1),
+            "--- Page 2/9 (40 chars, 1 image) ---\n"
+        );
+        assert_eq!(
+            page_header(2, 9, 40, 3),
+            "--- Page 2/9 (40 chars, 3 images) ---\n"
+        );
+    }
+
+    fn inline_image(page: usize, source: (u32, u32), shown: (u32, u32)) -> ExtractedImage {
+        ExtractedImage {
+            page_number: page,
+            index_on_page: 1,
+            source_width: source.0,
+            source_height: source.1,
+            payload: ImagePayload::Inline(crate::imaging::Encoded {
+                mime: "image/png",
+                extension: "png",
+                width: shown.0,
+                height: shown.1,
+                bytes: vec![0; 2048],
+            }),
+        }
+    }
+
+    #[test]
+    fn image_captions_report_native_and_shown_sizes() {
+        let caption = image_caption(1, 2, &inline_image(3, (3000, 2000), (1568, 1045)));
+        assert_eq!(
+            caption,
+            "[Image 1/2] page 3, image #1: 3000x2000 px, shown at 1568x1045 (PNG, 2.0 KB)"
+        );
+        let caption = image_caption(2, 2, &inline_image(4, (64, 64), (64, 64)));
+        assert!(caption.ends_with("64x64 px (PNG, 2.0 KB)"));
+    }
+
+    #[test]
+    fn image_summary_explains_skips_and_budget_stops() {
+        let outcome = ImageOutcome {
+            file_name: "a.pdf".into(),
+            total_pages: 10,
+            scanned_pages: 4,
+            images: vec![inline_image(2, (100, 100), (100, 100))],
+            skipped_small: 3,
+            skipped_duplicate: 1,
+            stop: Some((ImageStop::Budget, 4, 2)),
+            budget_bytes: Some(4 * 1024 * 1024),
+            ..Default::default()
+        };
+        let summary = images_summary(&outcome);
+        assert!(summary.starts_with("Extracted 1 image(s) from a.pdf (scanned 4 of 10 pages)."));
+        assert!(summary.contains("Skipped: 3 below min_side, 1 duplicate(s)."));
+        assert!(summary.contains("inline budget of 4.0 MB"));
+        assert!(summary.contains("pages=\"4-10\""));
+    }
+
+    #[test]
+    fn saved_images_are_listed_with_paths() {
+        let outcome = ImageOutcome {
+            file_name: "a.pdf".into(),
+            total_pages: 2,
+            scanned_pages: 2,
+            output_dir: Some("/out".into()),
+            images: vec![
+                ExtractedImage {
+                    page_number: 1,
+                    index_on_page: 2,
+                    source_width: 10,
+                    source_height: 10,
+                    payload: ImagePayload::Saved {
+                        path: "/out/a-p0001-02.png".into(),
+                        width: 10,
+                        height: 10,
+                        bytes: 300,
+                        format: "PNG",
+                    },
+                },
+                ExtractedImage {
+                    page_number: 2,
+                    index_on_page: 1,
+                    source_width: 10,
+                    source_height: 10,
+                    payload: ImagePayload::AlreadyExists {
+                        path: "/out/a-p0002-01.png".into(),
+                    },
+                },
+            ],
+            ..Default::default()
+        };
+        let summary = images_summary(&outcome);
+        assert!(summary.starts_with("Saved 2 image(s) from a.pdf to /out"));
+        assert!(summary.contains("- page 1, image #2: /out/a-p0001-02.png (10x10 PNG, 300 B)"));
+        assert!(summary.contains("a-p0002-01.png already exists"));
     }
 }

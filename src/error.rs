@@ -16,6 +16,9 @@ pub enum ToolError {
     #[error("Path exists but is not a regular file: '{0}'")]
     NotAFile(String),
 
+    #[error("Output path exists but is not a directory: '{0}'")]
+    NotADirectory(String),
+
     #[error(
         "PDF is {size}, which exceeds the configured limit of {limit}. \
          Raise `max_file_size_mb` in {config} or point at a smaller file."
@@ -26,7 +29,7 @@ pub enum ToolError {
         config: String,
     },
 
-    #[error("Failed to read '{path}': {source}")]
+    #[error("I/O error on '{path}': {source}")]
     Io {
         path: String,
         source: std::io::Error,
@@ -40,6 +43,9 @@ pub enum ToolError {
          Pass the `password` argument (for example password=\"...\") and retry."
     )]
     PasswordRequired,
+
+    #[error("A PDF password cannot contain a NUL character.")]
+    InvalidPassword,
 
     #[error("Incorrect password for '{0}'.")]
     WrongPassword(String),
@@ -62,8 +68,14 @@ pub enum ToolError {
     #[error("The search query is empty. Provide at least one non-whitespace character.")]
     EmptyQuery,
 
+    #[error("output_dir is empty. Provide the directory to write images into.")]
+    EmptyOutputDir,
+
     #[error("Search pattern is invalid: {0}")]
     BadPattern(String),
+
+    #[error("PDF engine queue is full; retry the request later")]
+    Busy,
 
     #[error("PDF engine worker stopped unexpectedly; the server must be restarted")]
     WorkerGone,

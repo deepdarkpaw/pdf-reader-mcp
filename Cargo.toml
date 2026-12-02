@@ -12,8 +12,10 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1.0.105"
+base64 = "0.22"
 dirs = "7.0.0"
 dunce = "1.0.5"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
 lru = "0.19.2"
 pdfium-render = "0.9.6"
 regex = "1.13.2"

@@ -29,7 +29,8 @@ OPTIONS:
     -V, --version     Print the version
 
 Without options the server reads MCP JSON-RPC messages on stdin and writes
-responses on stdout. Tools: read_pdf, get_pdf_info, search_pdf.
+responses on stdout. Tools: read_pdf, get_pdf_info, search_pdf,
+extract_pdf_images, save_pdf_images.
 ";
 
 /// Runs the command line and returns the process exit code.
@@ -109,7 +110,7 @@ enum Mode {
 }
 
 fn serve(config_path: Option<PathBuf>) -> anyhow::Result<()> {
-    let exe_dir = executable_directory();
+    let exe_dir = executable_directory()?;
     let loaded = load_config(config_path.as_deref(), &exe_dir)?;
     let _log_guard = logging::init(&loaded.config, &exe_dir);
     report_config(&loaded);
@@ -118,7 +119,7 @@ fn serve(config_path: Option<PathBuf>) -> anyhow::Result<()> {
     let bound = binding::load(&config, &exe_dir)?;
     tracing::info!(library = %bound.source, "pdf engine ready");
     let engine = Engine::spawn(config.clone(), bound.pdfium)?;
-    let server = PdfReaderServer::new(engine);
+    let server = PdfReaderServer::new(engine, config.inline_image_budget_bytes());
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -141,7 +142,13 @@ fn serve(config_path: Option<PathBuf>) -> anyhow::Result<()> {
 }
 
 fn self_check(config_path: Option<&Path>) -> ExitCode {
-    let exe_dir = executable_directory();
+    let exe_dir = match executable_directory() {
+        Ok(dir) => dir,
+        Err(err) => {
+            eprintln!("cannot locate executable: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
     let loaded = match load_config(config_path, &exe_dir) {
         Ok(loaded) => loaded,
         Err(err) => {
@@ -189,7 +196,13 @@ fn self_check(config_path: Option<&Path>) -> ExitCode {
 }
 
 fn init_config(config_path: Option<&Path>) -> ExitCode {
-    let exe_dir = executable_directory();
+    let exe_dir = match executable_directory() {
+        Ok(dir) => dir,
+        Err(err) => {
+            eprintln!("cannot locate executable: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
     let target = config_path
         .map(Path::to_path_buf)
         .unwrap_or_else(|| exe_dir.join(config::CONFIG_FILE_NAME));
@@ -240,10 +253,9 @@ fn report_config(loaded: &LoadedConfig) {
     }
 }
 
-fn executable_directory() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(Path::to_path_buf))
-        .or_else(|| std::env::current_dir().ok())
-        .unwrap_or_else(|| PathBuf::from("."))
+fn executable_directory() -> std::io::Result<PathBuf> {
+    std::env::current_exe()?
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| std::io::Error::other("executable has no parent directory"))
 }

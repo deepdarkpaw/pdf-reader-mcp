@@ -21,14 +21,18 @@ use regex::RegexBuilder;
 
 use crate::config::Config;
 use crate::error::{ToolError, ToolResult, display_path};
+use crate::imaging;
 use crate::pages;
+use crate::render::page_header;
 use crate::text;
 
-use super::cache::{DocRevision, PageCache, PageKey};
+use super::cache::{DocRevision, PageCache, PageContent, PageKey};
+use super::images::{self, Collector};
 use super::types::{
-    InfoOutcome, InfoRequest, MAX_CONTEXT_CHARS, MAX_PAGES_PER_READ, MAX_SEARCH_MATCHES,
-    OutlineEntry, PageBlock, PageTextSource, ReadOutcome, ReadRequest, SearchHit, SearchOutcome,
-    SearchRequest, StopReason, Truncation,
+    DEFAULT_MIN_IMAGE_SIDE, ImageOutcome, ImageRequest, ImageTarget, InfoOutcome, InfoRequest,
+    MAX_CONTEXT_CHARS, MAX_PAGES_PER_READ, MAX_SEARCH_MATCHES, OutlineEntry, PageBlock,
+    PageTextSource, ReadOutcome, ReadRequest, SearchHit, SearchOutcome, SearchRequest, StopReason,
+    Truncation,
 };
 
 /// Deepest bookmark nesting that will be reported.
@@ -52,7 +56,7 @@ struct OpenInput {
 impl Core {
     /// Creates a core bound to an already-loaded PDFium library.
     pub fn new(config: Arc<Config>, pdfium: Pdfium) -> Self {
-        let capacity = config.cache_capacity_chars();
+        let capacity = config.cache_capacity_bytes();
         Self {
             pdfium,
             cache: PageCache::new(capacity),
@@ -64,7 +68,7 @@ impl Core {
     pub fn cache_stats(&self) -> (usize, usize, u64, u64) {
         (
             self.cache.len(),
-            self.cache.characters(),
+            self.cache.bytes(),
             self.cache.hits(),
             self.cache.misses(),
         )
@@ -97,10 +101,11 @@ impl Core {
                 break;
             }
 
-            let (page_text, source) = page_text_cached(&doc, cache, &input.revision, page_index);
-            let full_chars = text::char_count(&page_text);
+            let (content, source) = page_content_cached(&doc, cache, &input.revision, page_index);
+            let page_text = &content.text;
+            let full_chars = text::char_count(page_text);
             let page_number = page_index + 1;
-            let header = format!("--- Page {page_number}/{total_pages} ({full_chars} chars) ---\n");
+            let header = page_header(page_number, total_pages, full_chars, content.images);
             let header_chars = text::char_count(&header);
             let trailing = 2; // the blank line after each page body
             let remaining = budget.saturating_sub(used);
@@ -112,6 +117,7 @@ impl Core {
                     total_pages,
                     full_chars,
                     shown: page_text.to_string(),
+                    images: content.images,
                     source,
                 });
                 continue;
@@ -123,7 +129,7 @@ impl Core {
             let marker_chars = text::char_count(marker);
             if remaining > header_chars + marker_chars + 24 {
                 let keep = remaining - header_chars - marker_chars;
-                let (piece, taken) = text::take_chars(&page_text, keep);
+                let (piece, taken) = text::take_chars(page_text, keep);
                 let mut shown = String::with_capacity(piece.len() + marker.len());
                 shown.push_str(piece);
                 shown.push_str(marker);
@@ -132,6 +138,7 @@ impl Core {
                     total_pages,
                     full_chars,
                     shown,
+                    images: content.images,
                     source,
                 });
                 truncation = Some(Truncation::MidPage {
@@ -196,21 +203,22 @@ impl Core {
         let mut limit_reached = false;
 
         'pages: for &page_index in &selection.indices {
-            let (page_text, _) = page_text_cached(&doc, cache, &input.revision, page_index);
+            let (content, _) = page_content_cached(&doc, cache, &input.revision, page_index);
+            let page_text = &*content.text;
             scanned_pages += 1;
-            scanned_chars += text::char_count(&page_text);
-            for found in pattern.find_iter(&page_text) {
-                if hits.len() >= limit {
-                    limit_reached = true;
-                    break 'pages;
-                }
+            scanned_chars += text::char_count(page_text);
+            for found in pattern.find_iter(page_text) {
                 let (snippet, left_clipped, right_clipped) =
-                    text::snippet(&page_text, found.start(), found.end(), context);
+                    text::snippet(page_text, found.start(), found.end(), context);
                 let snippet = decorate_snippet(snippet, left_clipped, right_clipped);
                 hits.push(SearchHit {
                     page_number: page_index + 1,
                     snippet,
                 });
+                if hits.len() == limit {
+                    limit_reached = true;
+                    break 'pages;
+                }
             }
         }
 
@@ -280,6 +288,74 @@ impl Core {
         })
     }
 
+    /// Extracts embedded images, returning them inline or writing them to disk.
+    pub fn extract_images(&mut self, req: ImageRequest) -> ToolResult<ImageOutcome> {
+        let input = self.open_input(&req.doc.path)?;
+
+        let Core { pdfium, .. } = self;
+        let doc = load_document(pdfium, &input, req.doc.password.as_deref())?;
+        let total_pages = page_count(&doc);
+        if total_pages == 0 {
+            return Err(ToolError::NoPages(display_path(&input.path)));
+        }
+        let selection = parse_selection(req.pages.as_deref(), total_pages)?;
+
+        // Create the output directory only once the document and the page
+        // selection are known to be valid, so a failed call leaves no trace.
+        let (target, output_dir, budget_bytes) = match req.target {
+            ImageTarget::Directory { dir, overwrite } => {
+                if dir.exists() && !dir.is_dir() {
+                    return Err(ToolError::NotADirectory(display_path(&dir)));
+                }
+                std::fs::create_dir_all(&dir).map_err(|err| ToolError::io(&dir, err))?;
+                let dir = dunce::canonicalize(&dir).map_err(|err| ToolError::io(&dir, err))?;
+                let shown = display_path(&dir);
+                (ImageTarget::Directory { dir, overwrite }, Some(shown), None)
+            }
+            ImageTarget::Inline {
+                max_dimension,
+                budget_bytes,
+            } => (
+                ImageTarget::Inline {
+                    max_dimension,
+                    budget_bytes,
+                },
+                None,
+                Some(budget_bytes),
+            ),
+        };
+
+        let stem = input
+            .path
+            .file_stem()
+            .map(|stem| imaging::file_stem_for(&stem.to_string_lossy()))
+            .unwrap_or_else(|| "pdf".to_string());
+        let mut collector = Collector::new(req.max_images, req.min_side, req.format, &target, stem);
+
+        for &page_index in &selection.indices {
+            let page = match doc.pages().get(page_index as i32) {
+                Ok(page) => page,
+                Err(err) => {
+                    collector
+                        .outcome
+                        .failures
+                        .push(format!("page {}: could not load ({err})", page_index + 1));
+                    continue;
+                }
+            };
+            if collector.visit_page(&doc, &page, page_index + 1).is_break() {
+                break;
+            }
+        }
+
+        let mut outcome = collector.outcome;
+        outcome.file_name = file_name(&input.path);
+        outcome.total_pages = total_pages;
+        outcome.output_dir = output_dir;
+        outcome.budget_bytes = budget_bytes;
+        Ok(outcome)
+    }
+
     fn open_input(&self, path: &Path) -> ToolResult<OpenInput> {
         let metadata = match fs::metadata(path) {
             Ok(metadata) => metadata,
@@ -333,9 +409,18 @@ fn load_document<'a>(
     input: &'a OpenInput,
     password: Option<&str>,
 ) -> ToolResult<PdfDocument<'a>> {
+    if password.is_some_and(|password| password.contains('\0')) {
+        return Err(ToolError::InvalidPassword);
+    }
     pdfium
         .load_pdf_from_byte_slice(&input.bytes, password)
-        .map_err(|err| map_open_error(err, &input.path, password.is_some()))
+        .map_err(|err| {
+            map_open_error(
+                err,
+                &input.path,
+                password.is_some_and(|value| !value.is_empty()),
+            )
+        })
 }
 
 fn map_open_error(err: PdfiumError, path: &Path, password_supplied: bool) -> ToolError {
@@ -381,34 +466,45 @@ fn parse_selection(spec: Option<&str>, total_pages: usize) -> ToolResult<pages::
     Ok(selection)
 }
 
-/// Returns the text of one page, consulting and filling the cache.
-fn page_text_cached(
+/// Returns the content of one page, consulting and filling the cache.
+fn page_content_cached(
     doc: &PdfDocument<'_>,
     cache: &mut PageCache,
     revision: &Arc<DocRevision>,
     page_index: usize,
-) -> (Arc<str>, PageTextSource) {
+) -> (PageContent, PageTextSource) {
     let key = PageKey::new(revision, page_index);
     if let Some(cached) = cache.get(&key) {
         return (cached, PageTextSource::Cache);
     }
 
-    let text: Arc<str> = match extract_page_text(doc, page_index) {
-        Ok(raw) => Arc::from(text::normalise(&raw).as_str()),
+    let content = match extract_page_content(doc, page_index) {
+        Ok((raw, images)) => PageContent::new(&text::normalise(&raw), images),
         Err(err) => {
-            tracing::warn!(page = page_index + 1, error = %err, "page text extraction failed");
-            Arc::from(
-                format!("[text extraction failed on page {}: {err}]", page_index + 1).as_str(),
-            )
+            tracing::warn!(page = page_index + 1, error = %err, "page extraction failed");
+            // Do not cache failures: a later call may succeed (e.g. after a
+            // transient memory error) and must not be served a stale error.
+            return (
+                PageContent::new(
+                    &format!("[text extraction failed on page {}: {err}]", page_index + 1),
+                    0,
+                ),
+                PageTextSource::Extracted,
+            );
         }
     };
-    cache.insert(key, text.clone());
-    (text, PageTextSource::Extracted)
+    cache.insert(key, content.clone());
+    (content, PageTextSource::Extracted)
 }
 
-fn extract_page_text(doc: &PdfDocument<'_>, page_index: usize) -> Result<String, PdfiumError> {
+fn extract_page_content(
+    doc: &PdfDocument<'_>,
+    page_index: usize,
+) -> Result<(String, usize), PdfiumError> {
     let page = doc.pages().get(page_index as i32)?;
-    page.text().map(|text| text.all())
+    let text = page.text()?.all();
+    let images = images::count_images(&page, DEFAULT_MIN_IMAGE_SIDE);
+    Ok((text, images))
 }
 
 fn collect_metadata(doc: &PdfDocument<'_>) -> Vec<(String, String)> {
@@ -440,26 +536,19 @@ fn describe_encryption(doc: &PdfDocument<'_>) -> (bool, Option<String>) {
     match doc.permissions().security_handler_revision() {
         Ok(PdfSecurityHandlerRevision::Unprotected) => (false, None),
         Ok(revision) => {
-            let name = match revision {
-                PdfSecurityHandlerRevision::Revision2 => "40-bit RC4",
-                PdfSecurityHandlerRevision::Revision3 => "128-bit RC4",
-                PdfSecurityHandlerRevision::Revision4 => "128-bit AES",
-                PdfSecurityHandlerRevision::Unprotected => "unprotected",
-            };
             let code = match revision {
                 PdfSecurityHandlerRevision::Revision2 => 2,
                 PdfSecurityHandlerRevision::Revision3 => 3,
                 PdfSecurityHandlerRevision::Revision4 => 4,
                 PdfSecurityHandlerRevision::Unprotected => -1,
             };
-            (
-                true,
-                Some(format!("{name} (security handler revision {code})")),
-            )
+            (true, Some(format!("security handler revision {code}")))
         }
         Err(err) => {
             tracing::debug!(error = %err, "security handler revision unavailable");
-            (false, None)
+            // The wrapper recognizes -1 (unprotected) separately. A non-enumerated
+            // revision, e.g. 6, is not an unencrypted document.
+            (true, Some("unrecognized security handler revision".into()))
         }
     }
 }

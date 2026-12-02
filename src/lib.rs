@@ -7,6 +7,7 @@
 //! - [`engine`] — PDFium binding, the single engine thread, the page cache and
 //!   the PDF operations themselves.
 //! - [`render`] — outcome-to-text formatting.
+//! - [`imaging`] — scaling and encoding of extracted images.
 //! - [`pages`], [`text`], [`path_util`], [`config`], [`error`] — helpers.
 //!
 //! The binary must never write to stdout outside the MCP transport. All
@@ -16,6 +17,7 @@ pub mod cli;
 pub mod config;
 pub mod engine;
 pub mod error;
+pub mod imaging;
 pub mod logging;
 pub mod pages;
 pub mod path_util;
