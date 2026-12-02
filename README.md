@@ -85,8 +85,10 @@ remaining 2270 chars of it. The configured cap is max_output_chars.]
 返回内容依次为：摘要、每张图的说明（页码、页内序号、原始尺寸、是否缩放）和图片本身。
 
 ```text
-Extracted 3 image(s) from paper.pdf (scanned 8 of 39 pages).
-[Image 1/3] page 1, image #1: 2520x1248 px, shown at 1568x776 (PNG, 302.4 KB)
+Extracted 2 image(s) from paper.pdf (scanned 1 of 39 pages).
+[Image 1/2] page 1, image #1: 2520x1248 px, shown at 1568x777 (PNG, 379.9 KB)
+<image>
+[Image 2/2] page 1, image #2: 1142x1248 px (PNG, 600.8 KB)
 <image>
 ```
 

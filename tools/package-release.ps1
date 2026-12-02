@@ -73,9 +73,14 @@ finally {
 $logs = Join-Path $staging "logs"
 if (Test-Path $logs) { Remove-Item -Recurse -Force $logs }
 
-Add-Type -AssemblyName System.IO.Compression.FileSystem
-[System.IO.Compression.ZipFile]::CreateFromDirectory(
-    $staging, $archive, [System.IO.Compression.CompressionLevel]::Optimal, $true)
+# Windows PowerShell 5.1's ZipFile writes "\" path separators, which many unzip
+# tools reject. Windows' bundled bsdtar writes standard "/" entries.
+$tar = Join-Path $env:SystemRoot "System32\tar.exe"
+if (-not (Test-Path $tar)) {
+    throw "$tar not found; Windows 10 1803 or later is required to build the archive"
+}
+& $tar -a -c -f $archive -C $releaseDir $name
+if ($LASTEXITCODE -ne 0) { throw "tar failed with exit code $LASTEXITCODE" }
 
 $hash = (Get-FileHash -Algorithm SHA256 -Path $archive).Hash.ToLowerInvariant()
 $sums = Join-Path $releaseDir "SHA256SUMS.txt"
