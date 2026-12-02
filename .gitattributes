@@ -1,0 +1,3 @@
+# Normalise text files; keep shell scripts LF so they run under bash on any OS.
+* text=auto
+*.sh text eol=lf
