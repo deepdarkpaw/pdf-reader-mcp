@@ -1,0 +1,38 @@
+[package]
+name = "pdf-reader-mcp"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+description = "MCP stdio server for reading, inspecting and searching local PDF files"
+license = "MIT"
+
+[[bin]]
+name = "pdf-reader"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+dirs = "7.0.0"
+dunce = "1.0.5"
+lru = "0.19.2"
+pdfium-render = "0.9.6"
+regex = "1.13.2"
+rmcp = { version = "3.12.0", features = ["transport-io"] }
+schemars = "1.2.3"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "signal"] }
+toml = "1.2.3"
+tracing = "0.1.44"
+tracing-appender = "0.2.5"
+tracing-subscriber = { version = "0.3.23", features = ["fmt", "env-filter"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

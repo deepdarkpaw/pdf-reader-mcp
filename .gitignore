@@ -1,0 +1,32 @@
+# Build output
+/target/
+/release/
+/vendor/
+/worktree/
+.tmp/
+
+# Compiled binaries and shared libraries
+*.exe
+*.dll
+*.so
+*.dylib
+*.lib
+*.pdb
+
+# Runtime output
+logs/
+*.log
+
+# Documentation other than the README
+*.md
+!README.md
+
+# Python leftovers from the original implementation
+__pycache__/
+*.pyc
+.venv/
+
+# OS junk
+.DS_Store
+Thumbs.db
+desktop.ini
