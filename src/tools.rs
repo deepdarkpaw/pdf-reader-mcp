@@ -194,6 +194,7 @@ impl PdfReaderServer {
     }
 }
 
+// Keep `version` in sync with Cargo.toml; the macro accepts literals only.
 #[tool_handler(
     name = "pdf-reader",
     version = "0.1.0",
