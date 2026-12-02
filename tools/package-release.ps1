@@ -30,6 +30,9 @@ Copy-Item $library (Join-Path $destination "pdfium.dll") -Force
 
 Push-Location $destination
 try {
+    # Regenerate the sample configuration so a re-run does not fail on the
+    # previous copy (`--init-config` refuses to overwrite an existing file).
+    Remove-Item "pdf-reader.toml" -Force -ErrorAction SilentlyContinue
     & ".\pdf-reader.exe" --init-config | Out-Null
     if ($LASTEXITCODE -ne 0) {
         throw "pdf-reader.exe --init-config failed with exit code $LASTEXITCODE"
