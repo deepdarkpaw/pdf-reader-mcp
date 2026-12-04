@@ -30,7 +30,8 @@ OPTIONS:
 
 Without options the server reads MCP JSON-RPC messages on stdin and writes
 responses on stdout. Tools: read_pdf, get_pdf_info, search_pdf,
-extract_pdf_images, save_pdf_images.
+extract_pdf_images, save_pdf_images. Each accepts one PDF or several
+(a list of paths, a directory or a glob pattern).
 ";
 
 /// Runs the command line and returns the process exit code.
@@ -119,7 +120,7 @@ fn serve(config_path: Option<PathBuf>) -> anyhow::Result<()> {
     let bound = binding::load(&config, &exe_dir)?;
     tracing::info!(library = %bound.source, "pdf engine ready");
     let engine = Engine::spawn(config.clone(), bound.pdfium)?;
-    let server = PdfReaderServer::new(engine, config.inline_image_budget_bytes());
+    let server = PdfReaderServer::new(engine, config);
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -174,6 +175,14 @@ fn self_check(config_path: Option<&Path>) -> ExitCode {
         crate::text::human_size(config.cache_size_mb * 1024 * 1024),
         config.default_max_chars,
         config.max_output_chars
+    );
+    println!(
+        "Multi-file:  up to {} files per call, {}",
+        config.max_files_per_call,
+        match config.batch_time_limit() {
+            Some(limit) => format!("{} s time limit", limit.as_secs()),
+            None => "no time limit".to_string(),
+        }
     );
     println!(
         "Logging:     level {} to {}/logs",

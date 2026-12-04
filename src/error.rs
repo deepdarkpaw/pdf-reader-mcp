@@ -10,6 +10,15 @@ use thiserror::Error;
 /// Failure modes that can abort a single tool call.
 #[derive(Debug, Error)]
 pub enum ToolError {
+    #[error(
+        "file_path is empty. Pass a PDF path, a directory, a glob pattern such as \
+         \"papers/**/*.pdf\", or a list of them."
+    )]
+    EmptyPath,
+
+    #[error("No PDF files to work on: {0}")]
+    NoFilesMatched(String),
+
     #[error("PDF file not found at '{0}'")]
     NotFound(String),
 
@@ -82,6 +91,9 @@ pub enum ToolError {
 
     #[error("PDF engine crashed while handling the request: {0}")]
     EnginePanic(String),
+
+    #[error("Internal error: {0}")]
+    Internal(String),
 }
 
 impl ToolError {

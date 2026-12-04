@@ -13,6 +13,7 @@
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::Deserialize;
 
@@ -45,6 +46,13 @@ pub struct Config {
     pub max_outline_entries: usize,
     /// Total encoded image bytes `extract_pdf_images` may return in one call, in MB.
     pub max_inline_image_mb: u64,
+    /// Most PDF files one tool call may cover; lists, directories and glob
+    /// patterns are cut at this count.
+    pub max_files_per_call: usize,
+    /// A multi-file call stops starting new files after this many seconds and
+    /// reports the rest as not processed (0 disables the limit). Keeps a large
+    /// batch under the request timeout of MCP clients (often 60 s).
+    pub batch_time_limit_secs: u64,
     /// `auto` loads the PDFium library next to the executable; otherwise an
     /// absolute path to the library.
     pub pdfium_library: String,
@@ -63,6 +71,8 @@ impl Default for Config {
             max_output_chars: 400_000,
             max_outline_entries: 200,
             max_inline_image_mb: 4,
+            max_files_per_call: 100,
+            batch_time_limit_secs: 50,
             pdfium_library: "auto".to_string(),
             log_level: "info".to_string(),
             log_to_file: true,
@@ -90,6 +100,11 @@ impl Config {
     /// Largest accepted file size in bytes.
     pub fn max_file_size_bytes(&self) -> u64 {
         self.max_file_size_mb.saturating_mul(1024 * 1024)
+    }
+
+    /// Time after which a multi-file call stops starting new files.
+    pub fn batch_time_limit(&self) -> Option<Duration> {
+        (self.batch_time_limit_secs > 0).then(|| Duration::from_secs(self.batch_time_limit_secs))
     }
 }
 
@@ -173,6 +188,18 @@ fn apply_env(config: &mut Config, warnings: &mut Vec<String>) {
         "PDF_READER_MAX_INLINE_IMAGE_MB",
         "max_inline_image_mb",
         |v| config.max_inline_image_mb = v,
+        warnings,
+    );
+    apply_env_number(
+        "PDF_READER_MAX_FILES",
+        "max_files_per_call",
+        |v| config.max_files_per_call = usize::try_from(v).unwrap_or(usize::MAX),
+        warnings,
+    );
+    apply_env_number(
+        "PDF_READER_BATCH_TIME_LIMIT_SECS",
+        "batch_time_limit_secs",
+        |v| config.batch_time_limit_secs = v,
         warnings,
     );
 
@@ -262,6 +289,20 @@ fn normalise(config: &mut Config, warnings: &mut Vec<String>) {
         "max_inline_image_mb",
         warnings,
     );
+    clamp_usize(
+        &mut config.max_files_per_call,
+        1,
+        1_000,
+        "max_files_per_call",
+        warnings,
+    );
+    clamp_u64(
+        &mut config.batch_time_limit_secs,
+        0,
+        3_600,
+        "batch_time_limit_secs",
+        warnings,
+    );
 
     if config.default_max_chars > config.max_output_chars {
         warnings.push(format!(
@@ -329,6 +370,15 @@ pub fn template() -> String {
          # Total encoded image data extract_pdf_images may return per call, in MB.\n\
          max_inline_image_mb = {}\n\
          \n\
+         # Most PDF files one call may cover when file_path is a list, a directory\n\
+         # or a glob pattern.\n\
+         max_files_per_call = {}\n\
+         \n\
+         # A multi-file call stops starting new files after this many seconds and\n\
+         # lists the rest as not processed (0 = no limit). Many MCP clients give up\n\
+         # on a request after 60 s.\n\
+         batch_time_limit_secs = {}\n\
+         \n\
          # \"auto\" loads the PDFium library next to this executable; otherwise give an\n\
          # absolute path (relative paths are rejected).\n\
          pdfium_library = \"auto\"\n\
@@ -343,7 +393,9 @@ pub fn template() -> String {
         defaults.default_max_chars,
         defaults.max_output_chars,
         defaults.max_outline_entries,
-        defaults.max_inline_image_mb
+        defaults.max_inline_image_mb,
+        defaults.max_files_per_call,
+        defaults.batch_time_limit_secs
     )
 }
 
@@ -370,6 +422,16 @@ mod tests {
         assert_eq!(parsed.default_max_chars, defaults.default_max_chars);
         assert_eq!(parsed.log_to_file, defaults.log_to_file);
         assert_eq!(parsed.max_inline_image_mb, defaults.max_inline_image_mb);
+        assert_eq!(parsed.max_files_per_call, defaults.max_files_per_call);
+        assert_eq!(parsed.batch_time_limit_secs, defaults.batch_time_limit_secs);
+    }
+
+    #[test]
+    fn a_zero_batch_time_limit_disables_it() {
+        let mut config = Config::default();
+        assert_eq!(config.batch_time_limit(), Some(Duration::from_secs(50)));
+        config.batch_time_limit_secs = 0;
+        assert_eq!(config.batch_time_limit(), None);
     }
 
     #[test]

@@ -41,9 +41,12 @@ pub fn fixture_pages() -> [String; 4] {
     ]
 }
 
+/// Blue channel of the gradient image in the default fixture.
+pub const DEFAULT_BLUE: u8 = 128;
+
 /// Pixel colour of the gradient image at (x, y).
 pub fn gradient_pixel(x: u32, y: u32) -> [u8; 3] {
-    [(x * 8) as u8, (y * 8) as u8, 128]
+    [(x * 8) as u8, (y * 8) as u8, DEFAULT_BLUE]
 }
 
 /// Builds the deterministic four-page fixture PDF.
@@ -52,6 +55,12 @@ pub fn gradient_pixel(x: u32, y: u32) -> [u8; 3] {
 /// 1 catalog, 2 page tree, 3-6 pages, 7-10 content streams, 11 font,
 /// 12-15 outline, 16 info, 17 gradient image, 18 decoration image.
 pub fn fixture_pdf() -> Vec<u8> {
+    fixture_pdf_with_blue(DEFAULT_BLUE)
+}
+
+/// The fixture with a differently tinted gradient image, so that images from
+/// two fixture files are not duplicates of each other.
+pub fn fixture_pdf_with_blue(blue: u8) -> Vec<u8> {
     let pages = fixture_pages();
     let mut objects: Vec<String> = Vec::new();
 
@@ -102,7 +111,8 @@ pub fn fixture_pdf() -> Vec<u8> {
     let mut gradient = Vec::with_capacity((GRADIENT_SIDE * GRADIENT_SIDE * 3) as usize);
     for y in 0..GRADIENT_SIDE {
         for x in 0..GRADIENT_SIDE {
-            gradient.extend_from_slice(&gradient_pixel(x, y));
+            let [red, green, _] = gradient_pixel(x, y);
+            gradient.extend_from_slice(&[red, green, blue]);
         }
     }
     objects.push(image_object(GRADIENT_SIDE, "/DeviceRGB", &gradient));
@@ -178,7 +188,12 @@ fn push_text_line(stream: &mut String, line: &str) {
 
 /// Writes the fixture PDF into `directory` and returns its path.
 pub fn write_fixture(directory: &Path, name: &str) -> PathBuf {
+    write_fixture_with_blue(directory, name, DEFAULT_BLUE)
+}
+
+/// Writes a fixture whose gradient image uses `blue` as its blue channel.
+pub fn write_fixture_with_blue(directory: &Path, name: &str, blue: u8) -> PathBuf {
     let path = directory.join(name);
-    std::fs::write(&path, fixture_pdf()).expect("fixture should be writable");
+    std::fs::write(&path, fixture_pdf_with_blue(blue)).expect("fixture should be writable");
     path
 }

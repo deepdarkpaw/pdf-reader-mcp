@@ -3,10 +3,13 @@
 //! The page headers and match lines keep the shape of the original Python
 //! server, so existing prompts keep working; the truncation note now states
 //! exactly where the response stopped instead of guessing the next page.
+//! Multi-file responses are assembled in [`batch`] from the same pieces.
+
+pub mod batch;
 
 use crate::engine::types::{
     ExtractedImage, ImageOutcome, ImagePayload, ImageStop, InfoOutcome, MAX_PAGES_PER_READ,
-    ReadOutcome, SearchOutcome, StopReason, Truncation,
+    OutlineEntry, ReadOutcome, SearchOutcome, StopReason, Truncation,
 };
 use crate::text;
 
@@ -27,6 +30,19 @@ pub fn page_header(page_number: usize, total_pages: usize, chars: usize, images:
 
 /// Renders a `read_pdf` response.
 pub fn read(outcome: &ReadOutcome) -> String {
+    let mut out = read_pages(outcome);
+    if let (Some(truncation), Some(reason)) = (outcome.truncation, outcome.stop_reason) {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(&truncation_note(outcome, truncation, reason));
+    }
+    out
+}
+
+/// Page blocks of a `read_pdf` outcome plus the scan hint, without the
+/// truncation note.
+pub(crate) fn read_pages(outcome: &ReadOutcome) -> String {
     let mut body = String::new();
     for block in &outcome.blocks {
         body.push_str(&page_header(
@@ -42,20 +58,9 @@ pub fn read(outcome: &ReadOutcome) -> String {
 
     if !outcome.blocks.is_empty() && outcome.blocks.iter().all(|block| block.full_chars == 0) {
         if !out.is_empty() {
-            out.push_str(
-                "
-
-",
-            );
-        }
-        out.push_str(SCAN_HINT);
-    }
-
-    if let (Some(truncation), Some(reason)) = (outcome.truncation, outcome.stop_reason) {
-        if !out.is_empty() {
             out.push_str("\n\n");
         }
-        out.push_str(&truncation_note(outcome, truncation, reason));
+        out.push_str(SCAN_HINT);
     }
     out
 }
@@ -181,7 +186,7 @@ pub fn info(outcome: &InfoOutcome) -> String {
     } else {
         lines.push("Metadata:".to_string());
         for (label, value) in &outcome.metadata {
-            lines.push(format!("  {label}: {value}"));
+            lines.push(format!("  {label}: {}", metadata_value(label, value)));
         }
     }
 
@@ -199,15 +204,31 @@ pub fn info(outcome: &InfoOutcome) -> String {
             outcome.outline.len()
         ));
         for entry in &outcome.outline {
-            let indent = "  ".repeat(entry.depth + 1);
-            match entry.page_number {
-                Some(page) => lines.push(format!("{indent}- {} (Page {page})", entry.title)),
-                None => lines.push(format!("{indent}- {}", entry.title)),
-            }
+            lines.push(outline_line(entry, 1));
         }
     }
 
     lines.join("\n")
+}
+
+/// A metadata value for display: dates in `YYYY-MM-DD HH:MM:SS` form, other
+/// values unchanged. Unparseable dates are shown as stored.
+pub(crate) fn metadata_value(label: &str, value: &str) -> String {
+    if matches!(label, "Creation Date" | "Modification Date")
+        && let Some(date) = text::pdf_date(value)
+    {
+        return date;
+    }
+    value.to_string()
+}
+
+/// One outline entry, indented by nesting depth plus `indent` levels.
+pub(crate) fn outline_line(entry: &OutlineEntry, indent: usize) -> String {
+    let indent = "  ".repeat(entry.depth + indent);
+    match entry.page_number {
+        Some(page) => format!("{indent}- {} (Page {page})", entry.title),
+        None => format!("{indent}- {}", entry.title),
+    }
 }
 
 /// Summary line(s) for an image extraction call.
@@ -230,21 +251,8 @@ pub fn images_summary(outcome: &ImageOutcome) -> String {
         ));
     }
 
-    let mut skipped = Vec::new();
-    if outcome.skipped_small > 0 {
-        skipped.push(format!("{} below min_side", outcome.skipped_small));
-    }
-    if outcome.skipped_duplicate > 0 {
-        skipped.push(format!("{} duplicate(s)", outcome.skipped_duplicate));
-    }
-    if outcome.skipped_oversized > 0 {
-        skipped.push(format!(
-            "{} larger than 64 megapixels",
-            outcome.skipped_oversized
-        ));
-    }
-    if !skipped.is_empty() {
-        lines.push(format!("Skipped: {}.", skipped.join(", ")));
+    if let Some(skipped) = skipped_summary(outcome) {
+        lines.push(format!("Skipped: {skipped}."));
     }
 
     if outcome.output_dir.is_some() {
@@ -275,8 +283,38 @@ pub fn images_summary(outcome: &ImageOutcome) -> String {
     lines.join("\n")
 }
 
+/// Images left out of an extraction, e.g. `3 below min_side, 1 duplicate(s)`.
+pub(crate) fn skipped_summary(outcome: &ImageOutcome) -> Option<String> {
+    let mut skipped = Vec::new();
+    if outcome.skipped_small > 0 {
+        skipped.push(format!("{} below min_side", outcome.skipped_small));
+    }
+    if outcome.skipped_duplicate > 0 {
+        skipped.push(format!("{} duplicate(s)", outcome.skipped_duplicate));
+    }
+    if outcome.skipped_oversized > 0 {
+        skipped.push(format!(
+            "{} larger than 64 megapixels",
+            outcome.skipped_oversized
+        ));
+    }
+    (!skipped.is_empty()).then(|| skipped.join(", "))
+}
+
 /// Caption placed before each inline image.
 pub fn image_caption(position: usize, total: usize, image: &ExtractedImage) -> String {
+    image_caption_in(position, total, image, None)
+}
+
+/// Caption placed before each inline image; `file` names the source PDF in
+/// multi-file responses.
+pub(crate) fn image_caption_in(
+    position: usize,
+    total: usize,
+    image: &ExtractedImage,
+    file: Option<&str>,
+) -> String {
+    let source = file.map(|name| format!("{name}, ")).unwrap_or_default();
     match &image.payload {
         ImagePayload::Inline(encoded) => {
             let label = if encoded.mime == "image/png" {
@@ -291,7 +329,7 @@ pub fn image_caption(position: usize, total: usize, image: &ExtractedImage) -> S
                     format!(", shown at {}x{}", encoded.width, encoded.height)
                 };
             format!(
-                "[Image {position}/{total}] page {}, image #{}: {}x{} px{scaled} ({label}, {})",
+                "[Image {position}/{total}] {source}page {}, image #{}: {}x{} px{scaled} ({label}, {})",
                 image.page_number,
                 image.index_on_page,
                 image.source_width,
@@ -303,7 +341,7 @@ pub fn image_caption(position: usize, total: usize, image: &ExtractedImage) -> S
     }
 }
 
-fn saved_line(image: &ExtractedImage) -> String {
+pub(crate) fn saved_line(image: &ExtractedImage) -> String {
     match &image.payload {
         ImagePayload::Saved {
             path,
@@ -349,6 +387,7 @@ mod tests {
         let outcome = ReadOutcome {
             total_pages: 2,
             budget: 20_000,
+            used_chars: 0,
             blocks: vec![block(1, 2, "hello"), block(2, 2, "world")],
             truncation: None,
             stop_reason: None,
@@ -364,6 +403,7 @@ mod tests {
         let outcome = ReadOutcome {
             total_pages: 10,
             budget: 20_000,
+            used_chars: 0,
             blocks: vec![block(3, 10, "partial")],
             truncation: Some(Truncation::MidPage {
                 page_number: 3,
@@ -385,6 +425,7 @@ mod tests {
         let outcome = ReadOutcome {
             total_pages: 10,
             budget: 2_000,
+            used_chars: 0,
             blocks: vec![block(1, 10, "text")],
             truncation: Some(Truncation::BeforePage { page_number: 2 }),
             stop_reason: Some(StopReason::CharBudget),
@@ -400,6 +441,7 @@ mod tests {
         let outcome = ReadOutcome {
             total_pages: 900,
             budget: 20_000,
+            used_chars: 0,
             blocks: vec![block(1, 900, "text")],
             truncation: Some(Truncation::BeforePage { page_number: 2 }),
             stop_reason: Some(StopReason::PageLimit),
@@ -414,6 +456,7 @@ mod tests {
         let outcome = ReadOutcome {
             total_pages: 3,
             budget: 20_000,
+            used_chars: 0,
             blocks: vec![block(1, 3, "")],
             truncation: None,
             stop_reason: None,

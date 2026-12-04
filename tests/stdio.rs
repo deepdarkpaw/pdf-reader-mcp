@@ -180,6 +180,22 @@ fn mcp_stdio_contract() {
             .filter_map(Value::as_str)
             .collect();
         assert!(required.contains(&"file_path"), "{name}: {required:?}");
+        // file_path takes one path or a list, inline (no $ref) for simple clients.
+        let file_path = &tool["inputSchema"]["properties"]["file_path"];
+        let kinds: Vec<&str> = file_path["anyOf"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{name}: file_path should be string or list: {file_path}"))
+            .iter()
+            .filter_map(|variant| variant["type"].as_str())
+            .collect();
+        assert_eq!(kinds, ["string", "array"], "{name}");
+        assert!(
+            file_path["description"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("glob pattern"),
+            "{name}: {file_path}"
+        );
         // Only save_pdf_images writes to disk.
         let read_only = name != "save_pdf_images";
         assert_eq!(tool["annotations"]["readOnlyHint"], read_only, "{name}");
@@ -256,6 +272,23 @@ fn mcp_stdio_contract() {
     assert_eq!(saved["result"]["isError"], false, "{saved}");
     assert!(text_of(&saved).contains("Saved 1 image(s)"));
     assert!(output_dir.join("stdio fixture-p0002-01.png").is_file());
+
+    let second = support::write_fixture(directory.path(), "second fixture.pdf");
+    let multi = server.call_tool(
+        10,
+        "search_pdf",
+        json!({
+            "file_path": [pdf_path, second.to_string_lossy()],
+            "query": "unstable resonator"
+        }),
+    );
+    assert_eq!(multi["result"]["isError"], false, "{multi}");
+    let text = text_of(&multi);
+    assert!(
+        text.starts_with("Found 4 match(es) in 2 of 2 file(s); showing 4."),
+        "{text}"
+    );
+    assert!(text.contains("second fixture.pdf: 2 match(es), 4 pages ==="));
 
     server.close();
 }

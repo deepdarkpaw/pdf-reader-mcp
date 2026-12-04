@@ -4,6 +4,7 @@
 //! The engine returns structured data; turning it into text is the renderer's
 //! job. That split keeps the PDF code testable without string comparisons.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use crate::imaging::{Encoded, OutputFormat};
@@ -86,6 +87,8 @@ pub struct ReadOutcome {
     pub total_pages: usize,
     /// Character budget that was applied.
     pub budget: usize,
+    /// Characters of the budget used by page headers and text.
+    pub used_chars: usize,
     /// Pages included, in request order.
     pub blocks: Vec<PageBlock>,
     /// Set when the response stops early.
@@ -244,6 +247,11 @@ pub struct ImageRequest {
     pub format: OutputFormat,
     /// Inline response or directory.
     pub target: ImageTarget,
+    /// File-name prefix for saved images; defaults to the PDF's own name.
+    pub file_stem: Option<String>,
+    /// Fingerprints of images already returned earlier in the same tool call
+    /// (multi-file calls); matching images count as duplicates.
+    pub known_images: HashSet<u64>,
 }
 
 /// What happened to one extracted image.
@@ -320,4 +328,7 @@ pub struct ImageOutcome {
     pub output_dir: Option<String>,
     /// Inline byte budget that applied, if any.
     pub budget_bytes: Option<usize>,
+    /// Fingerprints of every image seen, including the request's
+    /// `known_images`; passed on to the next file of a multi-file call.
+    pub known_images: HashSet<u64>,
 }

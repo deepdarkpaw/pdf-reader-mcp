@@ -128,9 +128,108 @@ pub fn grouped(value: u64) -> String {
     out
 }
 
+/// Shortens `text` to at most `max_chars` characters, marking the cut with `…`.
+pub fn clip(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    match text.char_indices().nth(max_chars) {
+        None => text.to_string(),
+        Some(_) => {
+            let (head, _) = take_chars(text, max_chars - 1);
+            format!("{head}…")
+        }
+    }
+}
+
+/// Formats a PDF date (`D:YYYYMMDDHHmmSSOHH'mm'`, every field after the year
+/// optional) as `YYYY-MM-DD HH:MM:SS +HH:MM`.
+///
+/// Returns `None` when the value is not a well-formed PDF date, so the caller
+/// can show it unchanged.
+pub fn pdf_date(raw: &str) -> Option<String> {
+    let value = raw.trim();
+    let value = value.strip_prefix("D:").unwrap_or(value);
+    let digits_len = value.bytes().take_while(u8::is_ascii_digit).count();
+    let (digits, zone) = value.split_at(digits_len);
+    if !(4..=14).contains(&digits_len) || !digits_len.is_multiple_of(2) {
+        return None;
+    }
+    let field = |start: usize| digits.get(start..start + 2).map(|f| f.parse::<u32>().ok());
+    let year = &digits[..4];
+    let month = field(4).flatten();
+    let day = field(6).flatten();
+    let hour = field(8).flatten();
+    let minute = field(10).flatten().unwrap_or(0);
+    let second = field(12).flatten().unwrap_or(0);
+
+    let in_range =
+        |value: Option<u32>, low: u32, high: u32| value.is_none_or(|v| (low..=high).contains(&v));
+    if !in_range(month, 1, 12)
+        || !in_range(day, 1, 31)
+        || !in_range(hour, 0, 23)
+        || minute > 59
+        || second > 59
+    {
+        return None;
+    }
+
+    let mut out = year.to_string();
+    if let Some(month) = month {
+        out.push_str(&format!("-{month:02}"));
+    }
+    if let Some(day) = day {
+        out.push_str(&format!("-{day:02}"));
+    }
+    if let Some(hour) = hour {
+        out.push_str(&format!(" {hour:02}:{minute:02}:{second:02}"));
+        match zone.chars().next() {
+            Some('Z') => out.push_str(" UTC"),
+            Some(sign @ ('+' | '-')) => {
+                let offset: String = zone[1..].chars().filter(char::is_ascii_digit).collect();
+                if offset.len() >= 2 {
+                    let minutes = offset.get(2..4).unwrap_or("00");
+                    out.push_str(&format!(" {sign}{}:{minutes}", &offset[..2]));
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clip_marks_cut_text_and_respects_characters() {
+        assert_eq!(clip("short", 10), "short");
+        assert_eq!(clip("exactly10!", 10), "exactly10!");
+        assert_eq!(clip("激光原理研究", 4), "激光原…");
+        assert_eq!(clip("abc", 0), "");
+    }
+
+    #[test]
+    fn pdf_dates_are_formatted_for_people() {
+        assert_eq!(
+            pdf_date("D:20240115093000+08'00'").as_deref(),
+            Some("2024-01-15 09:30:00 +08:00")
+        );
+        assert_eq!(
+            pdf_date("D:20231231235959Z").as_deref(),
+            Some("2023-12-31 23:59:59 UTC")
+        );
+        assert_eq!(
+            pdf_date("D:199812231952-08'00").as_deref(),
+            Some("1998-12-23 19:52:00 -08:00")
+        );
+        assert_eq!(pdf_date("20240115").as_deref(), Some("2024-01-15"));
+        assert_eq!(pdf_date("D:2024").as_deref(), Some("2024"));
+        assert_eq!(pdf_date("D:20241301"), None, "month 13");
+        assert_eq!(pdf_date("Tuesday"), None);
+        assert_eq!(pdf_date("D:202401151"), None, "odd digit count");
+    }
 
     #[test]
     fn normalises_crlf_and_null_padding() {

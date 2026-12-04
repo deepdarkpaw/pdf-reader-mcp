@@ -98,13 +98,15 @@ pub struct Collector<'r> {
 }
 
 impl<'r> Collector<'r> {
-    /// Creates a collector for one tool call.
+    /// Creates a collector for one tool call. Images whose fingerprint is in
+    /// `known` were returned earlier in the call and count as duplicates.
     pub fn new(
         max_images: usize,
         min_side: u32,
         format: OutputFormat,
         target: &'r ImageTarget,
         stem: String,
+        known: HashSet<u64>,
     ) -> Self {
         Self {
             max_images,
@@ -113,9 +115,16 @@ impl<'r> Collector<'r> {
             target,
             stem,
             outcome: ImageOutcome::default(),
-            seen: HashSet::new(),
+            seen: known,
             inline_bytes: 0,
         }
+    }
+
+    /// Ends collection, returning the results with every fingerprint seen.
+    pub fn finish(self) -> ImageOutcome {
+        let mut outcome = self.outcome;
+        outcome.known_images = self.seen;
+        outcome
     }
 
     /// Extracts the images of one page. Returns `Break` when extraction must stop.

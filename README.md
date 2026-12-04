@@ -4,7 +4,8 @@ Fast MCP stdio server for local PDFs: read text, search, inspect outlines and me
 extract embedded images (figures, photos, scanned pages) for vision models. Rust + PDFium.
 
 面向 MCP 客户端（Claude Desktop、Claude Code、Cursor 等）的本地 PDF 服务。通过 stdio 提供 5 个工具：
-读文本、搜索、查看目录/元数据、提取图片给模型“看”、把图片保存到磁盘。
+读文本、搜索、查看目录/元数据、提取图片给模型“看”、把图片保存到磁盘。每个工具都可以一次处理多个 PDF
+（路径列表、目录或通配符），不需要额外的工具。
 
 ## 快速开始（Windows x64）
 
@@ -33,6 +34,47 @@ Claude Code 也可以直接：`claude mcp add pdf-reader -- C:/Tools/pdf-reader-
 所有失败都以 MCP 工具错误返回（`isError: true`），错误信息说明原因和下一步怎么做。
 每个工具都接受 `password` 参数以打开加密 PDF。
 
+### `file_path`：一个文件或多个文件
+
+所有工具的 `file_path` 都可以是一个字符串或字符串列表，每一项可以是：
+
+| 写法 | 含义 |
+| --- | --- |
+| `C:/papers/a.pdf` | 单个文件（相对路径、引号、`~` 均可） |
+| `C:/papers` | 目录：其中的 PDF（不含子目录） |
+| `C:/papers/*.pdf`、`ch?.pdf`、`[ab]*.pdf` | 通配符，只匹配一层目录 |
+| `C:/papers/**/*.pdf` | `**` 跨任意层子目录 |
+| `["a.pdf", "C:/more/*.pdf"]` | 列表，以上写法可以混用 |
+
+- 只有“单个文件”时，输出与原来完全一样；目录、通配符或多项列表会切换为多文件输出，按文件分节，每节标题带完整路径。
+- 目录和通配符的结果按自然顺序排列（`ch2` 在 `ch10` 前），扩展名不区分大小写，重复的文件只处理一次。
+- 和 shell 一样，通配符不会匹配以 `.` 开头的隐藏文件或目录，除非模式里明确写出（如 `.archive/*.pdf`）。
+- 某个文件失败（损坏、需要密码、不存在）只在它自己的小节里报错，其他文件照常返回；全部失败时整个调用才是错误。
+- 输出预算在文件之间共享：
+
+| 工具 | 多文件时的行为 |
+| --- | --- |
+| `get_pdf_info` | 每个文件一个紧凑小节（页数、大小、版本、加密、标题、作者、创建日期）；目录树默认不列出，`include_outline=true` 时每个文件平均分配条数 |
+| `search_pdf` | 给出每个文件的命中数；`max_matches` 个片段轮流分配给各文件，每个有命中的文件都会出现 |
+| `read_pdf` | `max_chars` 平均分给各文件，没用完的额度顺延给后面的文件；不够分时列出未读的文件和续读参数 |
+| `extract_pdf_images` | `max_images` 平均分给各文件；同一张图在不同文件中重复出现也只返回一次；说明文字标出来源文件 |
+| `save_pdf_images` | 按文件顺序保存直到 `max_images`；不同目录下的同名 PDF 会得到不同前缀（`paper-…`、`paper-2-…`） |
+
+```text
+Found 6+ match(es) in 1 of 6 file(s); showing 6.
+
+=== [2/6] C:\papers\cn-en.pdf: 6+ match(es), 24 pages ===
+[Page 1]: ...最大储能超过 6 J 的侧面泵浦激光放大器，对该数学模型进行了实验验证...
+...
+No matches in 3 file(s): cavity.pdf, exam.pdf, en-paper.pdf.
+No extractable text in 1 file(s), probably scans; extract_pdf_images can show their pages: book.pdf.
+Failed [6/6] C:\papers\encrypted.pdf: PDF is encrypted and requires a password. ...
+```
+
+单次调用最多处理 `max_files_per_call` 个文件（默认 100）。超过 `batch_time_limit_secs`（默认 50 秒，
+低于很多客户端 60 秒的请求超时）后不再开始新文件。两种情况都会在 `Notes` 中列出没处理的文件，
+可以直接用来续调。
+
 ### `get_pdf_info`
 
 页数、PDF 版本、文件大小、加密状态、元数据、目录树（含页码）。读陌生文档时先调用它。
@@ -42,7 +84,7 @@ Claude Code 也可以直接：`claude mcp add pdf-reader -- C:/Tools/pdf-reader-
 
 | 参数 | 说明 |
 | --- | --- |
-| `file_path` | PDF 路径，支持相对路径、引号、`~` |
+| `file_path` | PDF 路径，或多个文件（见上文） |
 | `pages` | 1 起始：`3`、`1-5`、`2,7,10-12`、`-5`（到第 5 页）、`10-`（到末页）、`all` |
 | `max_chars` | 返回字符上限（按字符而非字节计），默认 20000 |
 
@@ -123,8 +165,8 @@ cargo build --release --locked
 `build.rs` 会把 `vendor/pdfium` 中的库复制到 `target/<profile>/`。打包 Windows 发布件：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File tools/package-release.ps1 -Version 0.1.0
-# 输出 release/v0.1.0/pdf-reader-mcp-v0.1.0-windows-x64.zip 与 SHA256SUMS.txt
+powershell -ExecutionPolicy Bypass -File tools/package-release.ps1 -Version 0.2.0
+# 输出 release/v0.2.0/pdf-reader-mcp-v0.2.0-windows-x64.zip 与 SHA256SUMS.txt
 ```
 
 ## 命令行
@@ -149,13 +191,16 @@ pdf-reader --config <PATH> 使用指定配置文件
 | `max_output_chars` | 400000 | 单次 `read_pdf` 字符硬上限 |
 | `max_outline_entries` | 200 | `get_pdf_info` 默认目录条数 |
 | `max_inline_image_mb` | 4 | 单次 `extract_pdf_images` 返回的图片数据上限 |
+| `max_files_per_call` | 100 | 单次调用最多处理的文件数（1-1000） |
+| `batch_time_limit_secs` | 50 | 多文件调用超过该秒数后不再开始新文件，0 表示不限 |
 | `pdfium_library` | `auto` | `auto` = exe 同目录的库；否则为绝对路径 |
 | `log_level` | `info` | error / warn / info / debug / trace |
 | `log_to_file` | true | 在 exe 目录的 `logs/` 写按天滚动的日志 |
 
 每个数值键都有对应环境变量（`PDF_READER_MAX_FILE_MB`、`PDF_READER_CACHE_MB`、
 `PDF_READER_DEFAULT_MAX_CHARS`、`PDF_READER_MAX_OUTPUT_CHARS`、`PDF_READER_MAX_OUTLINE_ENTRIES`、
-`PDF_READER_MAX_INLINE_IMAGE_MB`），另有 `PDF_READER_LOG_LEVEL`、`PDF_READER_LOG_TO_FILE`、
+`PDF_READER_MAX_INLINE_IMAGE_MB`、`PDF_READER_MAX_FILES`、`PDF_READER_BATCH_TIME_LIMIT_SECS`），
+另有 `PDF_READER_LOG_LEVEL`、`PDF_READER_LOG_TO_FILE`、
 `PDF_READER_LOG`（tracing 过滤语法）与 `PDFIUM_DLL_PATH`（绝对路径）。
 
 ## 安全与设计
@@ -166,13 +211,15 @@ pdf-reader --config <PATH> 使用指定配置文件
 - **单引擎线程**：PDFium 不是线程安全的，所有解析在一条专用线程上串行执行，请求队列有上限（满时返回忙碌错误），
   单次调用中的 panic 会被隔离为工具错误，进程继续服务。
 - **内存有界**：文件大小上限、页缓存（按字节与页数双重限额）、单图像素上限、单次图片返回量上限。
+- **多文件有界**：文件逐个排队处理，其他请求可以插队，客户端取消后在文件之间停止；单次调用的文件数、
+  耗时和目录遍历条目数（每个模式最多 10 万条，不跟随目录链接）都有上限。
 - **从内存加载 PDF**：PDFium 在 Windows 上无法打开含多字节字符的路径，因此先读入内存再解析，中文路径可用。
 - **按字符计数**：所有长度按 Unicode 字符计算，截断不会切碎中日文字符。
 
 ## 开发
 
 ```bash
-cargo test                  # 单元测试 + 生成夹具 PDF 的引擎测试 + 真实 stdio 协议测试
+cargo test                  # 单元测试 + 引擎测试 + 多文件工具层测试 + 真实 stdio 协议测试
 cargo clippy --all-targets
 cargo fmt --check
 ```

@@ -12,16 +12,30 @@ use std::path::PathBuf;
 /// The result is canonicalised when the path exists (removing `..` segments and
 /// symlinks) and otherwise resolved against the current directory.
 pub fn resolve(raw: &str) -> PathBuf {
-    let trimmed = strip_wrappers(raw.trim());
-    let expanded = expand_home(trimmed);
-    let absolute = if expanded.is_absolute() {
+    canonical(absolute(raw))
+}
+
+/// The argument text without surrounding whitespace, quotes or backticks.
+pub fn clean_text(raw: &str) -> &str {
+    strip_wrappers(raw.trim())
+}
+
+/// Cleans a client path and resolves it against the current directory without
+/// touching the file system, so glob patterns survive intact.
+pub fn absolute(raw: &str) -> PathBuf {
+    let expanded = expand_home(clean_text(raw));
+    if expanded.is_absolute() {
         expanded
     } else {
         env::current_dir()
             .map(|cwd| cwd.join(&expanded))
             .unwrap_or(expanded)
-    };
-    dunce::canonicalize(&absolute).unwrap_or(absolute)
+    }
+}
+
+/// Canonicalises a path that exists; returns other paths unchanged.
+pub fn canonical(path: PathBuf) -> PathBuf {
+    dunce::canonicalize(&path).unwrap_or(path)
 }
 
 /// Removes one layer of matching quotes/backticks and surrounding whitespace.

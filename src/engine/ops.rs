@@ -130,6 +130,7 @@ impl Core {
             if remaining > header_chars + marker_chars + 24 {
                 let keep = remaining - header_chars - marker_chars;
                 let (piece, taken) = text::take_chars(page_text, keep);
+                used += header_chars + taken + marker_chars;
                 let mut shown = String::with_capacity(piece.len() + marker.len());
                 shown.push_str(piece);
                 shown.push_str(marker);
@@ -167,6 +168,7 @@ impl Core {
         Ok(ReadOutcome {
             total_pages,
             budget,
+            used_chars: used,
             blocks,
             truncation,
             stop_reason,
@@ -325,12 +327,21 @@ impl Core {
             ),
         };
 
-        let stem = input
-            .path
-            .file_stem()
-            .map(|stem| imaging::file_stem_for(&stem.to_string_lossy()))
-            .unwrap_or_else(|| "pdf".to_string());
-        let mut collector = Collector::new(req.max_images, req.min_side, req.format, &target, stem);
+        let stem = req.file_stem.unwrap_or_else(|| {
+            input
+                .path
+                .file_stem()
+                .map(|stem| imaging::file_stem_for(&stem.to_string_lossy()))
+                .unwrap_or_else(|| "pdf".to_string())
+        });
+        let mut collector = Collector::new(
+            req.max_images,
+            req.min_side,
+            req.format,
+            &target,
+            stem,
+            req.known_images,
+        );
 
         for &page_index in &selection.indices {
             let page = match doc.pages().get(page_index as i32) {
@@ -348,7 +359,7 @@ impl Core {
             }
         }
 
-        let mut outcome = collector.outcome;
+        let mut outcome = collector.finish();
         outcome.file_name = file_name(&input.path);
         outcome.total_pages = total_pages;
         outcome.output_dir = output_dir;

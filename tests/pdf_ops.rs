@@ -418,6 +418,8 @@ fn inline_images(
                 max_dimension: 1568,
                 budget_bytes: 4 * 1024 * 1024,
             },
+            file_stem: None,
+            known_images: Default::default(),
         })
         .expect("image extraction should succeed")
 }
@@ -524,6 +526,8 @@ fn the_inline_budget_is_never_exceeded() {
                 max_dimension: 1568,
                 budget_bytes: 16,
             },
+            file_stem: None,
+            known_images: Default::default(),
         })
         .expect("image extraction should succeed");
     assert!(outcome.images.is_empty());
@@ -547,6 +551,8 @@ fn saving_writes_files_and_keeps_existing_ones() {
             dir: output.clone(),
             overwrite,
         },
+        file_stem: None,
+        known_images: Default::default(),
     };
 
     let first = core()
@@ -594,6 +600,8 @@ fn saving_into_a_file_path_is_rejected() {
                 dir: path.clone(),
                 overwrite: false,
             },
+            file_stem: None,
+            known_images: Default::default(),
         })
         .unwrap_err()
         .to_string();
